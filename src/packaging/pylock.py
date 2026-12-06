@@ -9,6 +9,10 @@ from __future__ import annotations
 __lazy_modules__ = {
     "collections.abc",
     "datetime",
+    "hashlib",
+    "hmac",
+    "json",
+    "secrets",
     "urllib.parse",
     f"{__spec__.parent}.markers",
     f"{__spec__.parent}.specifiers",
@@ -18,8 +22,12 @@ __lazy_modules__ = {
 }
 
 import dataclasses
+import hashlib
+import hmac
+import json
 import logging
 import re
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,7 +49,7 @@ from .markers import (
     prepare_environment,
 )
 from .specifiers import SpecifierSet
-from .tags import create_compatible_tags_selector, sys_tags
+from .tags import Tag, create_compatible_tags_selector, sys_tags
 from .utils import (
     NormalizedName,
     canonicalize_name,
@@ -57,8 +65,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from pathlib import Path
 
     from typing_extensions import Self
-
-    from .tags import Tag
 
 _logger = logging.getLogger(__name__)
 
@@ -331,7 +337,8 @@ class PylockUnsupportedVersionError(PylockValidationError):
 
 
 class PylockSelectError(Exception):
-    """Base exception for errors raised by :meth:`Pylock.select`.
+    """Base exception for errors raised by :meth:`Pylock.select` and
+    :meth:`Pylock.approve_targets`.
 
     .. versionadded:: 26.1
     """
@@ -587,6 +594,248 @@ class Package:
         return not (self.sdist or self.wheels)
 
 
+_APPROVAL_KEY_LENGTH = 32
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+@dict_state_pickle_compat
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _ApprovedTarget:
+    """The approved wheel selection for one target of an approved lock.
+
+    ``environment`` holds the marker environment of the target and ``tags``
+    its supported tags, serialized as ``(interpreter, abi, platform)``
+    triples in decreasing preference order. ``packages`` maps canonical
+    package names to the approved ``(filename, sha256)`` pair. ``proof``
+    authenticates all of the above, together with ``approval_id`` and the
+    target name, against the approval key.
+    """
+
+    approval_id: str
+    environment: dict[str, str]
+    tags: tuple[tuple[str, str, str], ...]
+    packages: dict[str, tuple[str, str]]
+    proof: str
+
+
+def _check_approval_key(key: object) -> bytes:
+    """Check that an approval key is 32 bytes."""
+    if not isinstance(key, bytes) or len(key) != _APPROVAL_KEY_LENGTH:
+        raise PylockValidationError("Approval key must be 32 bytes", context="key")
+    return key
+
+
+def _check_approval_profiles(profiles: object) -> Mapping[Any, Any]:
+    """Check that approval profiles are a non-empty mapping."""
+    if not isinstance(profiles, Mapping) or not profiles:
+        raise PylockValidationError(
+            "profiles must be a non-empty mapping of target names to "
+            "(environment, tags) pairs",
+            context="profiles",
+        )
+    return profiles
+
+
+def _check_approval_environment(environment: object) -> dict[str, str]:
+    """Validate an approval target environment, returned as a plain dict."""
+    if not isinstance(environment, Mapping):
+        raise PylockValidationError(
+            f"Unexpected type {type(environment).__name__} (expected Mapping)",
+            context="environment",
+        )
+    if not all(isinstance(key, str) for key in environment):
+        raise PylockValidationError(
+            "Approval environment keys must be strings", context="environment"
+        )
+    if set(environment) != set(default_environment()):
+        raise PylockValidationError(
+            "Approval environment keys must match default_environment()",
+            context="environment",
+        )
+    if not all(isinstance(value, str) for value in environment.values()):
+        raise PylockValidationError(
+            "Approval environment values must be strings", context="environment"
+        )
+    return dict(environment)
+
+
+def _check_approval_tags(tags: object) -> list[Tag]:
+    """Validate an approval target tags sequence."""
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence) or not tags:
+        raise PylockValidationError(
+            "Approval tags must be a non-empty sequence of Tag", context="tags"
+        )
+    for i, tag in enumerate(tags):
+        if not isinstance(tag, Tag):
+            raise PylockValidationError(
+                f"Unexpected type {type(tag).__name__} (expected Tag)",
+                context=f"tags[{i}]",
+            )
+    return list(tags)
+
+
+def _check_approval_tag_triples(tags: object) -> tuple[tuple[str, str, str], ...]:
+    """Validate approval tags in their serialized triple form."""
+    if isinstance(tags, (str, bytes)) or not isinstance(tags, Sequence) or not tags:
+        raise PylockValidationError(
+            "Approval tags must be a non-empty sequence", context="tags"
+        )
+    triples = []
+    for i, tag in enumerate(tags):
+        if (
+            isinstance(tag, (str, bytes))
+            or not isinstance(tag, Sequence)
+            or len(tag) != 3
+            or not all(isinstance(part, str) for part in tag)
+        ):
+            raise PylockValidationError(
+                "Approval tags must be (interpreter, abi, platform) triples of strings",
+                context=f"tags[{i}]",
+            )
+        triples.append((tag[0], tag[1], tag[2]))
+    return tuple(triples)
+
+
+def _check_approval_packages(packages: object) -> dict[str, tuple[str, str]]:
+    """Validate an approval package name to (filename, sha256) mapping."""
+    if not isinstance(packages, Mapping):
+        raise PylockValidationError(
+            f"Unexpected type {type(packages).__name__} (expected Mapping)",
+            context="packages",
+        )
+    approved_packages: dict[str, tuple[str, str]] = {}
+    for name, artifact in packages.items():
+        context = f"packages[{name!r}]"
+        if not isinstance(name, str) or not is_normalized_name(name):
+            raise PylockValidationError(
+                f"Name {name!r} is not normalized", context="packages"
+            )
+        if (
+            isinstance(artifact, (str, bytes))
+            or not isinstance(artifact, Sequence)
+            or len(artifact) != 2
+            or not all(isinstance(item, str) for item in artifact)
+        ):
+            raise PylockValidationError(
+                "Approved artifacts must be (filename, sha256) pairs of strings",
+                context=context,
+            )
+        filename, sha256 = artifact
+        try:
+            filename_name = parse_wheel_filename(filename)[0]
+        except Exception as e:
+            raise PylockValidationError(
+                f"Invalid wheel filename {filename!r}", context=context
+            ) from e
+        if filename_name != name:
+            raise PylockValidationError(
+                f"Name in {filename!r} is not consistent with package name {name!r}",
+                context=context,
+            )
+        if not _SHA256_HEX_RE.fullmatch(sha256):
+            raise PylockValidationError(
+                "Approved sha256 must be 64 lowercase hexadecimal characters",
+                context=context,
+            )
+        approved_packages[name] = (filename, sha256)
+    return approved_packages
+
+
+def _approval_proof(
+    key: bytes,
+    approval_id: str,
+    target: str,
+    environment: Mapping[str, str],
+    tags: Sequence[Sequence[str]],
+    packages: Mapping[str, Sequence[str]],
+) -> str:
+    """Compute the HMAC authenticating an approved target."""
+    message = json.dumps(
+        {
+            "approval_id": approval_id,
+            "target": target,
+            "environment": environment,
+            "tags": tags,
+            "packages": packages,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_CheckedApproval = tuple[
+    dict[str, str], tuple[tuple[str, str, str], ...], dict[str, tuple[str, str]]
+]
+
+
+def _check_approved_target(approved: _ApprovedTarget) -> _CheckedApproval:
+    """Validate an approved target record held by a Pylock instance."""
+    record: Any = approved
+    if not isinstance(record.approval_id, str) or not record.approval_id:
+        raise PylockValidationError("Approval id must be a non-empty string")
+    environment = _check_approval_environment(record.environment)
+    tag_triples = _check_approval_tag_triples(record.tags)
+    packages = _check_approval_packages(record.packages)
+    if not isinstance(record.proof, str) or not record.proof:
+        raise PylockValidationError("Approval proof must be a non-empty string")
+    return environment, tag_triples, packages
+
+
+def _approval_to_dict(target: str, approved: _ApprovedTarget) -> dict[str, Any]:
+    """Serialize an approved target to TOML-compatible data."""
+    return {
+        "id": approved.approval_id,
+        "target": target,
+        "environment": dict(approved.environment),
+        "tags": [list(tag) for tag in approved.tags],
+        "packages": {
+            name: [filename, sha256]
+            for name, (filename, sha256) in approved.packages.items()
+        },
+        "proof": approved.proof,
+    }
+
+
+def _approval_from_dict(
+    d: Mapping[str, Any], key: bytes
+) -> tuple[str, _ApprovedTarget]:
+    """Validate approval data and authenticate it with the approval key."""
+    try:
+        key = _check_approval_key(key)
+        approval_id = _get_required(d, str, "id")
+        target = _get_required(d, str, "target")
+        environment = _check_approval_environment(
+            _get_required(d, Mapping, "environment")  # type: ignore[type-abstract]
+        )
+        tags = _check_approval_tag_triples(
+            _get_required(d, Sequence, "tags")  # type: ignore[type-abstract]
+        )
+        packages = _check_approval_packages(
+            _get_required(d, Mapping, "packages")  # type: ignore[type-abstract]
+        )
+        proof = _get_required(d, str, "proof")
+    except PylockValidationError as e:
+        raise PylockValidationError(e, context="approval") from e
+    if not target:
+        raise PylockValidationError(
+            "Approval target must be a non-empty string", context="approval.target"
+        )
+    expected_proof = _approval_proof(
+        key, approval_id, target, environment, tags, packages
+    )
+    if not hmac.compare_digest(proof, expected_proof):
+        raise PylockValidationError("Approval proof does not match", context="approval")
+    approved = _ApprovedTarget(
+        approval_id=approval_id,
+        environment=environment,
+        tags=tags,
+        packages=packages,
+        proof=proof,
+    )
+    return target, approved
+
+
 @dict_state_pickle_compat
 @dataclass(frozen=True, kw_only=True, slots=True)
 class Pylock:
@@ -601,6 +850,7 @@ class Pylock:
     created_by: str
     packages: Sequence[Package]
     tool: Mapping[str, Any] | None = None
+    approvals: Mapping[str, _ApprovedTarget] | None = None
 
     @classmethod
     def _from_dict(cls, d: Mapping[str, Any]) -> Self:
@@ -627,23 +877,160 @@ class Pylock:
         return pylock
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any], /) -> Self:
+    def from_dict(
+        cls, d: Mapping[str, Any], /, *, approval_key: bytes | None = None
+    ) -> Self:
         """Create and validate a Pylock instance from a TOML dictionary.
 
         Raises :class:`PylockValidationError` if the input data is not
         spec-compliant.
-        """
-        return cls._from_dict(d)
 
-    def to_dict(self) -> Mapping[str, Any]:
-        """Convert the Pylock instance to a TOML dictionary."""
-        return dataclasses.asdict(self, dict_factory=_toml_dict_factory)
+        If the dictionary carries approval data, as produced by
+        :meth:`to_dict` with *approval_target*, *approval_key* must be
+        provided to authenticate it. The restored instance then only
+        carries the approved target the data was exported for.
+
+        .. versionchanged:: 26.5
+            Added the *approval_key* parameter.
+        """
+        pylock = cls._from_dict(d)
+        approval = _get(d, Mapping, "approval")  # type: ignore[type-abstract]
+        if approval is None:
+            return pylock
+        if approval_key is None:
+            raise PylockValidationError(
+                "Approval data requires providing approval_key",
+                context="approval",
+            )
+        target, approved = _approval_from_dict(approval, approval_key)
+        return dataclasses.replace(pylock, approvals={target: approved})
+
+    def to_dict(self, *, approval_target: str | None = None) -> Mapping[str, Any]:
+        """Convert the Pylock instance to a TOML dictionary.
+
+        Approval data recorded by :meth:`approve_targets` is not part of the
+        dictionary by default. If *approval_target* is given, the dictionary
+        includes the approval data of that target only, which
+        :meth:`from_dict` can restore with the approval key.
+
+        .. versionchanged:: 26.5
+            Added the *approval_target* parameter.
+        """
+        d = dataclasses.asdict(self, dict_factory=_toml_dict_factory)
+        d.pop("approvals", None)
+        if approval_target is None:
+            return d
+        target: Any = approval_target
+        if not isinstance(target, str) or not target:
+            raise PylockValidationError("approval_target must be a non-empty string")
+        approvals = self.approvals or {}
+        if target not in approvals:
+            raise PylockValidationError(f"No approval for target {target!r}")
+        approved = approvals[target]
+        if not isinstance(approved, _ApprovedTarget):
+            raise PylockValidationError(f"Invalid approval data for target {target!r}")
+        d["approval"] = _approval_to_dict(target, approved)
+        return d
 
     def validate(self) -> None:
         """Validate the Pylock instance against the specification.
 
         Raises :class:`PylockValidationError` otherwise."""
         self.from_dict(self.to_dict())
+
+    def approve_targets(
+        self,
+        profiles: Mapping[str, tuple[Environment, Sequence[Tag]]],
+        *,
+        key: bytes,
+    ) -> Self:
+        """Approve the wheel selection for a set of targets.
+
+        Each target is a name mapped to an ``(environment, tags)`` pair,
+        where *environment* has the keys of
+        :func:`~packaging.markers.default_environment` with string values
+        and *tags* is a non-empty sequence of :class:`~packaging.tags.Tag`.
+        For every target, packages are selected as with :meth:`select`
+        (with default extras and dependency groups); every selected
+        artifact must be a wheel with a ``sha256`` hash of 64 lowercase
+        hexadecimal characters. The target input and the mapping of
+        canonical package names to the selected ``(filename, sha256)``
+        pair are recorded and authenticated with *key*, which must be
+        32 bytes.
+
+        Returns a new :class:`Pylock` carrying the approvals, one
+        ``approval_id`` per call. Use :meth:`to_dict` with
+        *approval_target* to export the approval data of a single target,
+        and :meth:`from_dict` with *approval_key* to restore it.
+
+        This method must be used on valid Pylock instances (i.e. one
+        obtained from :meth:`Pylock.from_dict` or if constructed manually,
+        after calling :meth:`Pylock.validate`).
+
+        Raises :class:`PylockSelectError` if *profiles* or *key* are
+        invalid, or if the selection for a target cannot be approved.
+
+        .. versionadded:: 26.5
+        """
+        try:
+            key = _check_approval_key(key)
+            checked_profiles = _check_approval_profiles(profiles)
+        except PylockValidationError as e:
+            raise PylockSelectError(e.message) from e
+        approval_id = secrets.token_hex(16)
+        approvals: dict[str, _ApprovedTarget] = {}
+        for target, profile in checked_profiles.items():
+            if not isinstance(target, str) or not target:
+                raise PylockSelectError(
+                    f"Approval target names must be non-empty strings, got {target!r}"
+                )
+            try:
+                profile_environment, profile_tags = profile
+            except (TypeError, ValueError) as e:
+                raise PylockSelectError(
+                    f"Approval profile for target {target!r} must be an "
+                    f"(environment, tags) pair"
+                ) from e
+            try:
+                environment = _check_approval_environment(profile_environment)
+                tags = _check_approval_tags(profile_tags)
+            except PylockValidationError as e:
+                raise PylockSelectError(
+                    f"Invalid approval profile for target {target!r}: {e}"
+                ) from e
+            packages: dict[str, tuple[str, str]] = {}
+            for package, dist in self._select(
+                environment=cast("Environment", environment),
+                tags=tags,
+            ):
+                if not isinstance(dist, PackageWheel):
+                    raise PylockSelectError(
+                        f"Cannot approve target {target!r}: package "
+                        f"{package.name!r} selects "
+                        f"{type(dist).__name__}, only wheels can be approved"
+                    )
+                sha256 = dist.hashes.get("sha256")
+                if not isinstance(sha256, str) or not _SHA256_HEX_RE.fullmatch(sha256):
+                    raise PylockSelectError(
+                        f"Cannot approve target {target!r}: wheel "
+                        f"{dist.filename!r} of package {package.name!r} has "
+                        f"no sha256 hash of 64 lowercase hexadecimal "
+                        f"characters"
+                    )
+                packages[package.name] = (dist.filename, sha256)
+            tag_triples = tuple(
+                (tag.interpreter, tag.abi, tag.platform) for tag in tags
+            )
+            approvals[target] = _ApprovedTarget(
+                approval_id=approval_id,
+                environment=environment,
+                tags=tag_triples,
+                packages=packages,
+                proof=_approval_proof(
+                    key, approval_id, target, environment, tag_triples, packages
+                ),
+            )
+        return dataclasses.replace(self, approvals=approvals)
 
     def select(
         self,
@@ -653,6 +1040,8 @@ class Pylock:
         extras: Collection[str] | None = None,
         dependency_groups: Collection[str] | None = None,
         prefer_sdist_predicate: Callable[[NormalizedName], bool] | None = None,
+        approved_plan: Pylock | None = None,
+        approval_target: str | None = None,
     ) -> Iterator[
         tuple[
             Package,
@@ -679,6 +1068,16 @@ class Pylock:
         before attempting wheel compatibility. If no source distribution is
         available, wheel selection proceeds as usual without calling the predicate.
 
+        The *approved_plan* and *approval_target* parameters select from an
+        approved plan instead (see :meth:`approve_targets`). They must be
+        provided together and cannot be combined with the parameters above:
+        the target input recorded at approval time is used to recompute the
+        applicable packages of this lock, which must be the same set as at
+        approval time, and each package is paired with the approved wheel,
+        which must still be present and compatible in this lock. Only
+        ``(Package, PackageWheel)`` pairs are yielded, and no result is
+        produced at all if any check fails.
+
         This method must be used on valid Pylock instances (i.e. one obtained
         from :meth:`Pylock.from_dict` or if constructed manually, after calling
         :meth:`Pylock.validate`).
@@ -691,7 +1090,141 @@ class Pylock:
         .. versionchanged:: 26.4
             Raise :class:`PylockSelectError` if passed extras or dependency groups
             that are not declared in the corresponding pylock fields.
+
+        .. versionchanged:: 26.5
+            Added the *approved_plan* and *approval_target* parameters.
         """
+        if approved_plan is None and approval_target is None:
+            yield from self._select(
+                environment=environment,
+                tags=tags,
+                extras=extras,
+                dependency_groups=dependency_groups,
+                prefer_sdist_predicate=prefer_sdist_predicate,
+            )
+            return
+        if approved_plan is None or approval_target is None:
+            raise PylockSelectError(
+                "approved_plan and approval_target must be provided together"
+            )
+        if (
+            environment is not None
+            or tags is not None
+            or extras is not None
+            or dependency_groups is not None
+            or prefer_sdist_predicate is not None
+        ):
+            raise PylockSelectError(
+                "environment, tags, extras, dependency_groups and "
+                "prefer_sdist_predicate cannot be combined with "
+                "approved_plan and approval_target; the approved target "
+                "input is used instead"
+            )
+        yield from self._select_approved(approved_plan, approval_target)
+
+    def _select_approved(
+        self, approved_plan: Pylock, approval_target: str
+    ) -> Iterator[tuple[Package, PackageWheel]]:
+        """Select the approved wheels of an approved plan from this lock.
+
+        All checks are performed before anything is yielded, so that no
+        partial result is produced on error.
+        """
+        plan: Any = approved_plan
+        if not isinstance(plan, Pylock):
+            raise PylockSelectError(
+                f"approved_plan must be a Pylock instance, got {type(plan).__name__}"
+            )
+        target: Any = approval_target
+        if not isinstance(target, str) or not target:
+            raise PylockSelectError("approval_target must be a non-empty string")
+        approvals = plan.approvals
+        if not approvals or target not in approvals:
+            raise PylockSelectError(
+                f"The approved plan has no approval for target {target!r}"
+            )
+        approved = approvals[target]
+        if not isinstance(approved, _ApprovedTarget):
+            raise PylockSelectError(f"Invalid approval data for target {target!r}")
+        try:
+            environment, tag_triples, packages = _check_approved_target(approved)
+        except PylockValidationError as e:
+            raise PylockSelectError(
+                f"Invalid approval data for target {target!r}: {e}"
+            ) from e
+
+        tags = [Tag(*triple) for triple in tag_triples]
+
+        # Recompute the applicable packages of this lock with the target
+        # input recorded at approval time; the resulting set of package
+        # names must be the same as at approval time.
+        selected_packages = [
+            package
+            for package, _ in self._select(
+                environment=cast("Environment", environment),
+                tags=tags,
+            )
+        ]
+        selected_names = {package.name for package in selected_packages}
+        if selected_names != set(packages):
+            missing = sorted(set(packages) - selected_names)
+            extra = sorted(selected_names - set(packages))
+            raise PylockSelectError(
+                f"The packages selected for target {target!r} do "
+                f"not match the approved plan: "
+                f"{f'missing {missing}' if missing else ''}"
+                f"{', ' if missing and extra else ''}"
+                f"{f'unexpected {extra}' if extra else ''}"
+            )
+
+        # Pair each package with the approved wheel: it must still be
+        # present in the package entry, compatible with the approved tags,
+        # and match the approved filename and digest. Better ranked
+        # candidates cannot replace it, and there is no sdist fallback.
+        supported_tags = frozenset(tags)
+        result: list[tuple[Package, PackageWheel]] = []
+        for package in selected_packages:
+            filename, sha256 = packages[package.name]
+            approved_wheel = next(
+                (
+                    wheel
+                    for wheel in package.wheels or ()
+                    if wheel.filename == filename
+                    and wheel.hashes.get("sha256") == sha256
+                    and not parse_wheel_filename(wheel.filename)[-1].isdisjoint(
+                        supported_tags
+                    )
+                ),
+                None,
+            )
+            if approved_wheel is None:
+                raise PylockSelectError(
+                    f"No wheel matching the approved plan for package "
+                    f"{package.name!r} at target {target!r} "
+                    f"(expected {filename!r} with sha256 {sha256!r})"
+                )
+            result.append((package, approved_wheel))
+        yield from result
+
+    def _select(
+        self,
+        *,
+        environment: Environment | None = None,
+        tags: Sequence[Tag] | None = None,
+        extras: Collection[str] | None = None,
+        dependency_groups: Collection[str] | None = None,
+        prefer_sdist_predicate: Callable[[NormalizedName], bool] | None = None,
+    ) -> Iterator[
+        tuple[
+            Package,
+            PackageVcs
+            | PackageDirectory
+            | PackageArchive
+            | PackageWheel
+            | PackageSdist,
+        ]
+    ]:
+        """Select what to install from the lock file."""
         canonical_extras = {canonicalize_name(extra) for extra in extras or ()}
         unknown_extras = canonical_extras - set(self.extras or ())
         if unknown_extras:

@@ -1,6 +1,21 @@
 Changelog
 ---------
 
+26.5 - Unreleased
+~~~~~~~~~~~~~~~~~
+
+Features:
+
+* Add :meth:`Pylock.approve_targets() <packaging.pylock.Pylock.approve_targets>`
+  to record and authenticate the approved wheel selection of a lock file for
+  named targets, along with an ``approval_target`` parameter for
+  :meth:`Pylock.to_dict() <packaging.pylock.Pylock.to_dict>` to export a
+  single target's approval, an ``approval_key`` parameter for
+  :meth:`Pylock.from_dict() <packaging.pylock.Pylock.from_dict>` to verify
+  and restore it, and ``approved_plan``/``approval_target`` parameters for
+  :meth:`Pylock.select() <packaging.pylock.Pylock.select>` to select the
+  approved wheels from a valid lock.
+
 26.4 - 2026-11-23
 ~~~~~~~~~~~~~~~~~
 
