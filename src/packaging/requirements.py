@@ -7,6 +7,7 @@ __lazy_modules__ = {
     "copy",
     f"{__spec__.parent}._parser",
     f"{__spec__.parent}._tokenizer",
+    f"{__spec__.parent}.advisories",
     f"{__spec__.parent}.markers",
     f"{__spec__.parent}.specifiers",
     f"{__spec__.parent}.utils",
@@ -20,14 +21,18 @@ from typing import TYPE_CHECKING, Any
 
 from ._parser import parse_requirement as _parse_requirement
 from ._tokenizer import ParserSyntaxError
+from .advisories import _check_policy, _check_seconds, _query_environment
 from .markers import Marker, _normalize_extra_values
 from .specifiers import InvalidSpecifier, SpecifierSet
 from .utils import canonicalize_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from typing_extensions import Self
+
+    from .advisories import AdvisoryPolicy
+    from .ranges import VersionRange
 
 __all__ = [
     "InvalidRequirement",
@@ -42,6 +47,26 @@ def __dir__() -> list[str]:
 # Sentinel for __replace__, typed as Any so it can be the default for any field.
 # mypy is missing sentinel currently
 _UNSET: Any = object() if sys.version_info < (3, 15) else builtins.sentinel("_UNSET")  # type: ignore[attr-defined]
+
+
+def _accepted_range(requirement: Requirement) -> VersionRange:
+    """The pre-release-counting range of versions a requirement accepts.
+
+    Friend of :meth:`packaging.metadata.Metadata.exposures`. Pre-releases
+    count towards the accepted versions, as they do in the policy.
+
+    :raises ValueError: for URL or ``===`` requirements, which name no
+        version set.
+    """
+    if requirement.url is not None:
+        raise ValueError(
+            f"URL requirements have no version exposure: {requirement.name!r}"
+        )
+    if requirement.specifier._has_arbitrary:
+        raise ValueError(
+            f"=== requirements have no version exposure: {requirement.name!r}"
+        )
+    return requirement.specifier.__replace__(prereleases=True).to_range()
 
 
 class InvalidRequirement(ValueError):
@@ -202,6 +227,60 @@ class Requirement:
         # Specifiers technically can be mutated, so deep copy needed
         result.specifier = copy.deepcopy(tmp.specifier)
         return result
+
+    def exposure(
+        self,
+        policy: AdvisoryPolicy,
+        *,
+        environment: Mapping[str, str] | None = None,
+        at: int,
+    ) -> dict[str, VersionRange]:
+        """The advisory-affected versions this dependency accepts, per advisory.
+
+        Evaluate this requirement against *policy* and return a mapping of
+        advisory identifier to the non-empty
+        :class:`~packaging.ranges.VersionRange` of versions that this
+        dependency accepts, that the advisory currently affects, and that no
+        active waiver covers. Advisory identifiers absent from the mapping
+        leave nothing exposed. If the requirement's marker does not hold for
+        *environment*, the requirement is not in effect and the result is
+        empty.
+
+        *environment* fills in string fields of
+        :func:`~packaging.markers.default_environment`; the marker's
+        ``extra`` is the empty string. *at* is the query time in seconds and
+        only governs waiver expiry: a waiver applies while ``at`` is less
+        than its ``until``. Both *at* and waiver expiries are non-boolean,
+        non-negative integers.
+
+        :raises ValueError: if an argument is invalid, or the requirement is
+            in effect and has a URL or a ``===`` specifier, neither of which
+            names a version set.
+
+        >>> from packaging.advisories import AdvisoryPolicy
+        >>> from packaging.requirements import Requirement
+        >>> policy = AdvisoryPolicy()
+        >>> policy.set_affected("requests", "CVE-2024-0001", ">=2.0,<2.31")
+        >>> Requirement("requests>=2.10").exposure(policy, environment={}, at=0)
+        {'CVE-2024-0001': <VersionRange '[2.10, 2.31.dev0)' pre=True>}
+        >>> Requirement("requests>=2.40").exposure(policy, environment={}, at=0)
+        {}
+        >>> Requirement("requests; python_version < '3'").exposure(
+        ...     policy, environment={}, at=0)
+        {}
+
+        .. versionadded:: 26.5
+        """
+        _check_policy(policy)
+        _check_seconds(at, "at")
+        resolved_environment = _query_environment(environment)
+
+        # A requirement whose marker does not hold is not in effect.
+        if self.marker is not None and not self.marker.evaluate(resolved_environment):
+            return {}
+
+        accepted = _accepted_range(self)
+        return policy._exposure(canonicalize_name(self.name), accepted, at)
 
     def _iter_parts(self, name: str) -> Iterator[str]:
         yield name

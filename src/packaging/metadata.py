@@ -25,14 +25,16 @@ from typing import (
     cast,
 )
 
-from . import licenses, requirements, specifiers, utils
+from . import advisories, licenses, requirements, specifiers, utils
 from . import version as version_module
 from .errors import ExceptionGroup, _ErrorCollector
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from .advisories import AdvisoryPolicy
     from .licenses import NormalizedLicenseExpression
+    from .ranges import VersionRange
     from .version import Version
 
 T = typing.TypeVar("T")
@@ -1030,6 +1032,76 @@ class Metadata:
         message = RFC822Message()
         self._write_metadata(message)
         return message
+
+    def exposures(
+        self,
+        policy: AdvisoryPolicy,
+        *,
+        environment: Mapping[str, str] | None = None,
+        at: int,
+    ) -> dict[utils.NormalizedName, dict[str, VersionRange]]:
+        """The advisory-affected versions of each dependency, per package.
+
+        Evaluate every ``Requires-Dist`` entry against *policy* and return,
+        per normalized package name, a mapping of advisory identifier to the
+        non-empty :class:`~packaging.ranges.VersionRange` of accepted,
+        currently affected, and un-waived versions, as
+        :meth:`packaging.requirements.Requirement.exposure` computes it.
+        Packages with nothing exposed are omitted. Effective requirements
+        naming the same package are first intersected into one version
+        constraint.
+
+        *environment* fills in string fields of
+        :func:`~packaging.markers.default_environment`; the marker's
+        ``extra`` is the empty string. *at* is the query time in seconds and
+        only governs waiver expiry.
+
+        :raises ValueError: if an argument is invalid, or an effective
+            requirement has a URL or a ``===`` specifier.
+
+        >>> from packaging.advisories import AdvisoryPolicy
+        >>> from packaging.metadata import Metadata
+        >>> text = (
+        ...     "Metadata-Version: 2.1\\n"
+        ...     "Name: demo\\n"
+        ...     "Version: 1.0\\n"
+        ...     "Requires-Dist: requests>=2.0,<2.31\\n"
+        ...     "Requires-Dist: urllib3<2\\n"
+        ... )
+        >>> metadata = Metadata.from_email(text)
+        >>> policy = AdvisoryPolicy()
+        >>> policy.set_affected("requests", "CVE-2024-0001", ">=2.0,<2.5")
+        >>> policy.waive("requests", "CVE-2024-0001", "<2.2", until=1_800_000_000)
+        >>> metadata.exposures(policy, environment={}, at=1_700_000_000)
+        {'requests': {'CVE-2024-0001': <VersionRange '[2.2.dev0, 2.5.dev0)' pre=True>}}
+
+        .. versionadded:: 26.5
+        """
+        advisories._check_policy(policy)
+        advisories._check_seconds(at, "at")
+        resolved_environment = advisories._query_environment(environment)
+
+        # Intersect the version constraints of effective same-name
+        # requirements before querying the policy.
+        accepted_by_name: dict[utils.NormalizedName, VersionRange] = {}
+        for requirement in self.requires_dist or []:
+            if requirement.marker is not None and not requirement.marker.evaluate(
+                resolved_environment
+            ):
+                continue
+            accepted = requirements._accepted_range(requirement)
+            name = utils.canonicalize_name(requirement.name)
+            previous = accepted_by_name.get(name)
+            accepted_by_name[name] = (
+                accepted if previous is None else previous.intersection(accepted)
+            )
+
+        exposures: dict[utils.NormalizedName, dict[str, VersionRange]] = {}
+        for name, accepted in accepted_by_name.items():
+            exposed = policy._exposure(name, accepted, at)
+            if exposed:
+                exposures[name] = exposed
+        return exposures
 
     def _write_metadata(self, message: RFC822Message) -> None:
         """

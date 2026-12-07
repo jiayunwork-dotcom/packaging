@@ -6,6 +6,13 @@ Changelog
 
 Features:
 
+* Add :class:`packaging.advisories.AdvisoryPolicy` to record the versions each
+  security advisory affects per package, with waivers that can only shrink as
+  advisories are revised, and the
+  :meth:`Requirement.exposure() <packaging.requirements.Requirement.exposure>`
+  and :meth:`Metadata.exposures() <packaging.metadata.Metadata.exposures>`
+  queries reporting the accepted, affected, and un-waived version ranges of
+  dependencies.
 * Add :meth:`Pylock.approve_targets() <packaging.pylock.Pylock.approve_targets>`
   to record and authenticate the approved wheel selection of a lock file for
   named targets, along with an ``approval_target`` parameter for

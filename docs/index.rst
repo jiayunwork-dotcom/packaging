@@ -30,6 +30,7 @@ The ``packaging`` library uses calendar-based versioning (``YY.N``).
     licenses
     requirements
     metadata
+    advisories
     tags
     pylock
     direct_url
